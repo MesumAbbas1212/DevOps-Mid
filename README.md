@@ -1,90 +1,129 @@
-# Assignment Submission Portal - CSC418 DevOps Midterm
+# Assignment Submission Portal - CSC418 DevOps (Midterm + Lab Final)
+
+**Student:** Mesum Abbas  
+**Registration No:** FA23-BSE-048  
+**Repository:** https://github.com/MesumAbbas1212/DevOps-Mid
 
 ## Overview
-A simple assignment submission portal with automated testing, CI/CD pipeline, and local test report receiver.
+A Flask-based assignment submission portal that stores submissions in a JSON file inside a single configurable data directory. The project started as the GitHub Actions midterm and now includes a fully containerised Jenkins CI/CD pipeline for the Lab Final.
 
 ## Features
 - Student submission form (Name, Registration Number, Assignment Title, Submission URL)
 - Form validation (required fields and URL validation)
 - Display of all submissions
-- Automated tests on every push
-- Test reports sent to local receiver and saved as JSON
-- GitHub Actions CI pipeline
+- Persistent storage in `DATA_DIR/submissions.json`
+- Pytest suite (3 tests) that writes only to isolated temporary storage
+- Docker image and Docker Compose setup (portal + test service)
+- Jenkins Pipeline (Pipeline script from SCM) that builds, tests with Docker and Compose, deploys and health-checks the portal
+- GitHub webhook trigger through an ngrok tunnel
+- Health-checked deployment using the Compose healthcheck
 
-## Setup Instructions
+## Configuration
 
-### Prerequisites
-- Python 3.11+
-- Git
-- A tunneling service (ngrok, cloudflared) or run GitHub Actions locally with act
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATA_DIR` | `./data` (host) / `/app/data` (container) | Directory that holds `submissions.json` |
+| `PORT` | `5000` | Port the Flask server listens on (bound to `0.0.0.0`) |
 
-### Running the Application Locally
+## Running Locally
 
-1. Install dependencies:
 ```bash
 pip install -r requirements.txt
-```
-
-2. Run the Flask app:
-```bash
-python app.py
-```
-The app will be available at `http://localhost:5000`
-
-### Running Tests
-
-Run all tests:
-```bash
+python app.py                 # http://localhost:5000
 python -m pytest test_app.py -v
 ```
 
-Run with JSON report:
+The tests use pytest's `tmp_path` and `monkeypatch` so they never touch the real `DATA_DIR/submissions.json`.
+
+## Task 2 - Docker
+
+Build the image:
+
 ```bash
-python -m pytest test_app.py -v --json-report --json-report-file=pytest-report.json
+docker build -t fa23-bse-048-portal:latest .
 ```
 
-### Running the Local Report Receiver
+Create a named volume and start the portal:
 
-1. Start the receiver:
 ```bash
-python receiver.py
-```
-The receiver runs on `http://127.0.0.1:5001`
-
-2. For GitHub-hosted runners to reach your local machine, use a tunnel:
-```bash
-ngrok http 5001
-# or
-cloudflared tunnel --url http://localhost:5001
+docker volume create fa23-bse-048-portal-data
+docker run -d --name fa23-bse-048-portal-task2 \
+  -p 5000:5000 \
+  -e DATA_DIR=/app/data -e PORT=5000 \
+  -v fa23-bse-048-portal-data:/app/data \
+  fa23-bse-048-portal:latest
 ```
 
-3. Add the tunnel URL as a GitHub secret named `RECEIVER_URL` in your repository settings.
+Add a submission through the form (or `curl`), remove the container (`docker rm -f fa23-bse-048-portal-task2`), start a new container from the same image and volume, and the submission is still listed.
 
-## CI/CD Pipeline
+## Task 3 - Docker Compose
 
-The pipeline (`.github/workflows/ci.yml`) runs on every push:
-1. Checks out code
-2. Sets up Python
-3. Installs dependencies
-4. Runs tests with JSON reporting
-5. Processes results into required format and sends to receiver (if configured)
-6. Uploads test report as artifact
+```bash
+docker compose up -d --build          # builds image and starts the portal with the named volume
+docker compose ps                     # portal should be healthy
+docker compose run --rm test          # runs pytest inside a container built from the same image
+docker compose down                   # stops portal, keeps the named volume and its data
+```
+
+`compose.yaml` defines:
+- `portal`: builds the image, publishes `5000:5000`, mounts named volume `fa23-bse-048-portal-data` at `/app/data`, sets `DATA_DIR`/`PORT`, defines a healthcheck.
+- `test`: uses the same image, runs `pytest`, isolated `DATA_DIR=/tmp/test-data`, has `profiles: ["test"]` so it only runs when explicitly requested.
+- Named volume `fa23-bse-048-portal-data` so data survives container removal (only `docker compose down -v` deletes it).
+
+## Jenkins Pipeline (Lab Final)
+
+### Jenkins setup
+
+Custom image (`docker/jenkins/Dockerfile`) extends `jenkins/jenkins:lts` with the Docker CLI, Docker Compose plugin, git, curl, the required Jenkins plugins and an init script that creates the pipeline job.
+
+```bash
+docker build -t fa23-bse-048-final-jenkins:latest -f docker/jenkins/Dockerfile docker/jenkins
+
+docker volume create fa23-bse-048-final-jenkins-home
+
+docker run -d --name fa23-bse-048-final-jenkins --user root \
+  -p 18081:8080 -p 50001:50000 \
+  --add-host=host.docker.internal:host-gateway \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v fa23-bse-048-final-jenkins-home:/var/jenkins_home \
+  -e JAVA_OPTS="-Djenkins.install.runSetupWizard=false" \
+  fa23-bse-048-final-jenkins:latest
+```
+
+Jenkins: http://localhost:18081 (job `fa23-bse-048-final-pipeline`, Pipeline script from SCM, `Jenkinsfile` on `main`).
+
+### GitHub webhook through ngrok
+
+```bash
+ngrok http 18081
+```
+
+GitHub repository webhook:
+- Payload URL: `https://<ngrok-url>/github-webhook/`
+- Content type: `application/json`
+- Secret: empty
+- Events: just the push event
+
+### Pipeline stages (`Jenkinsfile`)
+
+1. **Docker Version** - prints `docker version` and `docker compose version`.
+2. **Build** - `docker build` tagging the image with the build number, commit SHA and `latest`.
+3. **Test with Docker** - runs tests in a temporary container, copies out `reports/docker-junit.xml`, removes the container; a failing test exits non-zero and fails the build.
+4. **Test with Compose** - `docker compose run` on the `test` service, copies out `reports/compose-junit.xml`, removes the container.
+5. **Deploy** - only when both test stages passed: `docker compose up -d --no-build --force-recreate portal`.
+6. **Verify Deployment Health** - waits until `docker inspect` reports `healthy` and `GET http://host.docker.internal:5000/` succeeds (bonus: health-checked deployment).
+
+`post { always }` removes every temporary test container (by label, plus named containers) even after failed runs, publishes `reports/*.xml` as JUnit test results and archives them. If a test stage fails, the Deploy stage is skipped, leaving the previously running portal container and its data unchanged.
+
+## Bonus - Docker Hub image with commit SHA tag
+
+Add Jenkins credentials with ID `dockerhub-credentials` (Docker Hub username + access token). The pipeline can then push `$DOCKERHUB_USER/fa23-bse-048-portal:<GIT_COMMIT>` using `--password-stdin` inside `withCredentials`, so the credentials never appear in the Jenkinsfile or console output.
+
+## Midterm CI (GitHub Actions)
+
+The original `.github/workflows/ci.yml` still runs pytest on push, generates `test-report.json`, uploads it and sends the email/Pages artifacts when secrets are configured. See the midterm report for details.
 
 ## Test Cases
-1. **Complete details and valid URL** - Submission saved and appears in list
-2. **Missing registration number** - Rejected with validation message, not saved
-3. **Invalid submission URL** - Rejected, not saved
-
-## Test Report Format
-The `test-report.json` contains:
-- Repository name, branch, commit SHA, pipeline run ID, execution timestamp
-- Each test's name, result, and failure message (if failed)
-- Total, passed, failed counts and overall status
-
-## Demonstration
-For the midterm demo, you'll need to show:
-1. Push with passing tests → receiver gets report
-2. Introduce defect → push with failing tests → receiver gets report with failures
-3. Fix defect → push with passing tests → receiver gets report
-
-Make sure both receiver and tunnel (if using GitHub-hosted runner) are running during demonstration.
+1. **Complete details and valid URL** - Submission saved and appears in list.
+2. **Missing registration number** - Rejected with validation message, not saved.
+3. **Invalid submission URL** - Rejected, not saved.

@@ -32,6 +32,8 @@ pipeline {
             steps {
                 sh '''
                     set -eu
+                    rm -rf reports
+                    mkdir -p reports
                     echo "Building image for commit ${GIT_COMMIT} (build ${BUILD_NUMBER})"
                     docker build \
                       --label "fa23-bse-048.component=portal" \
@@ -59,7 +61,7 @@ pipeline {
                       --label "${TEST_LABEL}" \
                       -e DATA_DIR=/tmp/test-data \
                       "${IMAGE_NAME}:${BUILD_NUMBER}" \
-                      python -m pytest test_app.py -v --junitxml=/tmp/junit.xml
+                      python -m pytest test_app.py -v -o junit_suite_name=DockerTests --junitxml=/tmp/junit.xml
                     docker_status=$?
                     set -e
 
@@ -81,7 +83,7 @@ pipeline {
 
                     set +e
                     docker compose run --no-deps --name "compose-test-${BUILD_NUMBER}" test \
-                      python -m pytest test_app.py -v --junitxml=/tmp/compose-junit.xml
+                      python -m pytest test_app.py -v -o junit_suite_name=ComposeTests --junitxml=/tmp/compose-junit.xml
                     compose_status=$?
                     set -e
 
